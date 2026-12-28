@@ -1,0 +1,103 @@
+# Intel (x86_64) Mac build for this fork. Upstream only publishes Apple silicon.
+# Builds in "local" mode: upstream limits the official Nuvio sign-in settings to its own repository.
+name: Build macOS Intel
+on:
+  workflow_dispatch:
+  push:
+    branches: [intel-mac-build]
+permissions:
+  contents: read
+concurrency:
+  group: macos-intel
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    env:
+      TARGET: x86_64-apple-darwin
+      CARGO_INCREMENTAL: '0'
+      PROFILE_NAME: release
+      ACCOUNT_MODE: local
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop-gpui
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: bash ../../.github/scripts/setup-rust.sh
+      - name: Build the native executable
+        run: bash ../../.github/scripts/build-unix.sh
+      - name: Assemble and sign the app (ad hoc)
+        run: |
+          test "$(lipo -archs "$PROGRAM")" = x86_64
+          mkdir -p "$RUNNER_TEMP/out"
+          python3 tools/package-native/package.py macos --binary "$PROGRAM" --bundle-only --output "$RUNNER_TEMP/bundle"
+          app="$RUNNER_TEMP/bundle/Nuvio-rs.app"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
+          "$app/Contents/MacOS/Nuvio-rs" --help
+          echo "APP_PATH=$app" >> "$GITHUB_ENV"
+      - name: Check that the app opens and stays open
+        run: |
+          "$APP_PATH/Contents/MacOS/Nuvio-rs" > "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          sleep 20
+          screencapture -x "$RUNNER_TEMP/screenshot.png" || true
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "::error::The app closed by itself"
+            cat "$RUNNER_TEMP/app.log"
+            exit 1
+          fi
+          kill "$pid"
+          cat "$RUNNER_TEMP/app.log"
+      - name: Make the DMG
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          stage="$RUNNER_TEMP/stage"
+          mkdir "$stage"
+          ditto "$APP_PATH" "$stage/Nuvio-rs.app"
+          ln -s /Applications "$stage/Applications"
+          dmg="$RUNNER_TEMP/out/Nuvio-rs-$version-x86_64.dmg"
+          hdiutil create -volname Nuvio-rs -srcfolder "$stage" -format UDZO "$dmg"
+          hdiutil verify "$dmg"
+          (cd "$RUNNER_TEMP/out" && shasum -a 256 ./*.dmg > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-intel
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: launch-check
+          path: |
+            ${{ runner.temp }}/screenshot.png
+            ${{ runner.temp }}/app.log
+          if-no-files-found: ignore
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-intel
+          path: out
+      - name: Publish the DMG in this fork's releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          dmg=$(basename out/*.dmg)
+          version=${dmg#Nuvio-rs-}
+          version=${version%-x86_64.dmg}
+          tag="intel-v$version-$GITHUB_RUN_NUMBER"
+          gh release create "$tag" out/* --target "$GITHUB_SHA" --prerelease \
+            --title "Nuvio-rs $version for Intel Macs (build $GITHUB_RUN_NUMBER)" \
+            --notes "Unofficial Intel (x86_64) build of haaihond/NuvioDesktop-rs. Not notarized. Uses a local profile only (no Nuvio sign-in). Playback needs mpv: brew install mpv"
